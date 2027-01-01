@@ -14,6 +14,37 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install . pytest
+      - run: pip install --no-index .  # must build without PyPI
+      - name: Run all 36 cases from the installed package (pytest and validate.py read src/)
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -I - <<'EOF'
+          import math
+          from itertools import product
+          from pathlib import Path
+          import natupy
+          where = Path(natupy.__file__).resolve()
+          assert "site-packages" in where.parts, where
+          # Keep the expected matrix independent of the installed package.
+          volumes = (100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55)
+          conditions = ("none", "bra", "sports", "bikini")
+          expected = set(product(volumes, conditions))
+          completed = set()
+          for volume in natupy.VOLUMES_ML:
+              for condition in natupy.CONDITIONS:
+                  model = natupy.SwayModel(volume, condition, adult=True)
+                  model.step(1 / 60, natupy.AT_REST)
+                  moved = model.step(1 / 60, (0, -14, 0, 0, 0, 0, 0, 0, 0))
+                  assert set(moved) == set(natupy.POINTS) and len(moved) == 19, (volume, condition)
+                  assert all(math.isfinite(x) for p in moved.values() for x in p), (volume, condition)
+                  assert any(x for p in moved.values() for x in p), (volume, condition)
+                  completed.add((volume, condition))
+          assert completed == expected, {
+              "missing": sorted(expected - completed),
+              "unexpected": sorted(completed - expected),
+          }
+          print(f"{len(completed)} cases OK:", where)
+          EOF
+      - run: pip install pytest
       - run: pytest
       - run: python validation/validate.py --check
