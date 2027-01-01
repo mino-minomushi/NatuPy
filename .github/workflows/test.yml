@@ -15,6 +15,25 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install --no-index .  # must build without PyPI
+      - name: Run all 36 cases from the installed package (pytest and validate.py read src/)
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -I - <<'EOF'
+          import math
+          from pathlib import Path
+          import natupy
+          where = Path(natupy.__file__).resolve()
+          assert "site-packages" in where.parts, where
+          for volume in natupy.VOLUMES_ML:
+              for condition in natupy.CONDITIONS:
+                  model = natupy.SwayModel(volume, condition, adult=True)
+                  model.step(1 / 60, natupy.AT_REST)
+                  moved = model.step(1 / 60, (0, -14, 0, 0, 0, 0, 0, 0, 0))
+                  assert set(moved) == set(natupy.POINTS) and len(moved) == 19, (volume, condition)
+                  assert all(math.isfinite(x) for p in moved.values() for x in p), (volume, condition)
+                  assert any(x for p in moved.values() for x in p), (volume, condition)
+          print("36 cases OK:", where)
+          EOF
       - run: pip install pytest
       - run: pytest
       - run: python validation/validate.py --check
