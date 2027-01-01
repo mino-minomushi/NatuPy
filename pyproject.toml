@@ -1,6 +1,7 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = []  # nothing to download: the build tool is in build_backend/, so PyPI is not needed
+build-backend = "flit_core.buildapi"
+backend-path = ["build_backend"]
 
 [project]
 name = "NatuPy"
@@ -16,11 +17,12 @@ keywords = ["biomechanics", "reduced-order model", "finite element", "secondary 
 [project.scripts]
 natupy = "natupy.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.flit.module]
+name = "natupy"
 
-[tool.setuptools.package-data]
-natupy = ["data/*.json"]
+[tool.flit.sdist]
+include = ["build_backend/", "docs/", "examples/", "tests/", "validation/", "README.*.md"]
+exclude = ["**/__pycache__/"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
