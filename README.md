@@ -17,16 +17,24 @@ FEM with about 1 ms per frame. For adult bodies only.
 - `softness` and `damping` parameters for a stronger, longer sway
 - Causal: one call per frame, so it can run during playback
 
-> **Status: experimental (0.1.0).** The model was compared with FEM, **not with measurements on people**.
+> **Status: experimental (0.2.0).** The model was compared with FEM, **not with measurements on people**.
 > Do not use it for medical decisions or to claim the performance of a garment.
 
 ## Install
 
+Install or upgrade from GitHub in a virtual environment.
+
 ```bash
-pip install git+https://github.com/mino-minomushi/NatuPy
+python -m pip install --upgrade git+https://github.com/mino-minomushi/NatuPy.git
+python -c "import natupy; print(natupy.__version__)"
 ```
 
-To run the examples and the validation, clone the repository and run `pip install .` in it.
+To run the examples and validation locally, download the source and run this in the folder containing `pyproject.toml`.
+
+```bash
+python -m pip install --no-index .
+python -c "import natupy; print(natupy.__version__)"
+```
 
 ## Use
 
@@ -35,10 +43,14 @@ from natupy import SwayModel, drive_from_poses
 
 drives = drive_from_poses(positions, rotations, fps=60, loop=True)   # animated thorax
 model = SwayModel(400, "sports", adult=True, side="L")
-for d in drives:
-    moved = model.step(1 / 60, d, arm=0.0)      # metres, thorax frame
-    print(moved["N3"])                          # tip: (left, up, forward)
+for i, d in enumerate(drives):
+    moved = model.step(1 / 60, d, frame_index=i)    # metres, thorax frame
+    print(moved["N3"])                             # tip: (left, up, forward)
 ```
+
+**Create one model per side outside the frame loop and reuse it.** Rebuilding or resetting it each frame loses the motion history, even if the output still moves. The optional `frame_index` checks the sequence from zero and raises `ValueError` on a mismatch.
+
+**For 30 fps output** from a 60 fps source, use `frames = model.bake(drives, fps=60, output_fps=30)`. This keeps all physics updates. For a 30 fps source, set `fps=30`. See the [30 fps example](examples/bake_30fps.py) for optional interpolation.
 
 `python examples/character.py` runs the whole path from a chest bone to moved vertices. **[docs/USAGE.md](docs/USAGE.md)**
 explains every step: axes for Blender, Unity, Unreal and glTF, bone offsets, loops, applying the result, and
@@ -128,7 +140,7 @@ on motion outside the fit, the mean error was 0.61 mm (RMSE over 19 points) and 
 - Raising the arms, touching, lying down and being upside down are not modelled.
 - Large rotation jumps and impacts beyond running are not part of the checks in this package.
 - Frame rate matters. Compared with 167 fps input, the tip range in running was 1 to 4% smaller at 60 fps and 4 to 12%
-  smaller at 30 fps. Use 60 fps or more.
+  smaller at 30 fps. Keep the original input rate when possible.
 - The FEM used one adult body shape, one set of material values and a coarse mesh. People differ.
 
 ## Paper

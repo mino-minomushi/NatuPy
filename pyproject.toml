@@ -5,7 +5,7 @@ backend-path = ["build_backend"]
 
 [project]
 name = "NatuPy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Natural Breast Motion Physics in Python: lightweight equations based on finite element analysis, for adult 3D avatars"
 readme = "README.md"
 requires-python = ">=3.9"

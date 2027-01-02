@@ -17,16 +17,24 @@
 - 揺れをもっと強くするパラメータ（柔らかさ `softness`、減衰 `damping`）付き
 - 1コマずつ順に計算するので、再生しながら使える
 
-> **試験版（0.1.0）です。** 比べた相手はFEMで、**人で測った値ではありません**。
+> **試験版（0.2.0）です。** 比べた相手はFEMで、**人で測った値ではありません**。
 > 医療の判断や、衣類の性能の根拠には使わないでください。
 
 ## 入れ方
 
+仮想環境で次のコマンドを実行すると、GitHubからインストールまたは更新できます。
+
 ```bash
-pip install git+https://github.com/mino-minomushi/NatuPy
+python -m pip install --upgrade git+https://github.com/mino-minomushi/NatuPy.git
+python -c "import natupy; print(natupy.__version__)"
 ```
 
-例や検証も動かすときは、リポジトリをダウンロードし、その中で `pip install .` を実行します。
+実行例や検証データも使う場合は、ソースをダウンロードして `pyproject.toml` のあるフォルダで実行します。
+
+```bash
+python -m pip install --no-index .
+python -c "import natupy; print(natupy.__version__)"
+```
 
 ## 使い方
 
@@ -35,10 +43,14 @@ from natupy import SwayModel, drive_from_poses
 
 drives = drive_from_poses(positions, rotations, fps=60, loop=True)   # 胸郭のアニメーション
 model = SwayModel(400, "sports", adult=True, side="L")
-for d in drives:
-    moved = model.step(1 / 60, d, arm=0.0)      # 単位は m、胸郭に固定した座標
-    print(moved["N3"])                          # 先端の（左, 上, 前）
+for i, d in enumerate(drives):
+    moved = model.step(1 / 60, d, frame_index=i)    # 単位は m、胸郭に固定した座標
+    print(moved["N3"])                             # 先端の（左, 上, 前）
 ```
+
+**左右それぞれのモデルをループの外で作り、同じモデルを使い続けます。** 毎コマ作り直したり `reset()` したりすると、出力が動いていても揺れの履歴が失われます。例のように0からの連番を `frame_index` に渡すと、順番が合わない時点で `ValueError` が出ます。
+
+**30 fpsで書き出す場合**、60 fpsの入力があるなら `frames = model.bake(drives, fps=60, output_fps=30)` で全コマを計算してから出力を間引きます。元が30 fpsなら `fps=30` を指定します。[30 fpsの実行例](examples/bake_30fps.py) で補間の有無を比較できます。
 
 `python examples/character.py` で、胸の骨から頂点を動かすまでの全部の例が動きます。
 座標のそろえ方（Blender・Unity・Unreal・glTF）、骨の向きの直し方、キャラクターへの反映、困ったときの対処は、
@@ -124,7 +136,7 @@ SwayModel(400, "bra", adult=True, softness=1.5, damping=0.5)
 - 右側は左側の鏡写しです。右側だけのFEMは計算していません
 - 腕を上げる、触れる、寝る、逆さになる動きは扱えません
 - 大きな回転ジャンプや、走りより強い衝撃は、同梱の検証に入っていません
-- コマ数で結果が変わります。167 fpsの入力と比べ、走りの先端の幅は60 fpsで1〜4%、30 fpsで4〜12%小さく出ました。60 fps以上で使ってください
+- コマ数で結果が変わります。167 fpsの入力と比べ、走りの先端の幅は60 fpsで1〜4%、30 fpsで4〜12%小さく出ました。元の入力が60 fps以上なら、計算前に間引かないでください
 - FEMは、大人の体型1つ、材料の値1組、粗いメッシュで計算しています。実際の体には個人差があります
 
 ## 論文

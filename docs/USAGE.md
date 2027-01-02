@@ -84,7 +84,17 @@ The world is **right-handed with y up**. On the body, x = left, y = up, z = forw
 Turn the character first if it faces another way.
 
 `rotations` are 3x3 matrices. **Column 1 is the direction of the body's left, column 2 up, column 3 forward**, in world
-axes. Standing and facing +z gives the identity. Convert each column with the same table.
+axes. Standing and facing +z gives the identity. Apply only the axis permutation and signs to each column.
+For Unreal Engine, **divide only positions by 100**. Keep direction vectors at unit length.
+
+```python
+def axis(x, y, z):
+    return -y, z, x
+
+position = tuple(v / 100 for v in axis(0, 0, 120))
+rotation = tuple(zip(axis(0, -1, 0), axis(0, 0, 1), axis(1, 0, 0)))
+```
+
 
 ### If the bone has other axes
 
@@ -110,10 +120,17 @@ same number (`size` in `character.py`). This is a rule of thumb that was not che
 
 ### Loops and smoothness
 
+- Use three coordinates per position and a 3×3 matrix per rotation. Use finite values for poses and arm angles.
+  Errors for invalid positions or rotations give the zero-based frame number.
+  Use right-handed orthonormal axes. Remove scale, shear and reflections. To allow rounding, each squared column
+  length may differ from one by up to 0.002 and each pairwise dot product from zero by the same amount.
+- A change of exactly 180 degrees has no unique direction. Include an intermediate pose and resample at a uniform
+  rate. This applies to the last-to-first transition of a loop too.
+- With `loop=False`, the spline assumes the first and last translational accelerations equal their nearest neighbours.
 - `loop=True` is for motion whose last frame is followed by its first, such as walking or running in place. For motion
   that travels, subtract the travel or use `loop=False`.
 - The input contains accelerations: small jitter in the position becomes strong sway. Smooth captured motion first.
-- Use **60 fps or more**. At 30 fps the sway in running was 4 to 12% smaller.
+- Keep the original input rate. At 30 fps the sway in running was 4 to 12% smaller.
 
 ### Making the nine numbers yourself
 
@@ -137,19 +154,78 @@ same value. Use 0 if the arms do not swing or you do not know. Raised arms are n
 ```python
 left = SwayModel(400, "bra", adult=True, side="L")
 right = SwayModel(400, "bra", adult=True, side="R")
+if len(drives) != len(arms):
+    raise ValueError("expected one arm sample per frame")
 frames = []
 for lap in range(4):                            # let a loop settle for about three laps
-    for d, a in zip(drives, arms):
-        l, r = left.step(1 / fps, d, a), right.step(1 / fps, d, a)
+    for i, (d, a) in enumerate(zip(drives, arms), start=lap * len(drives)):
+        l = left.step(1 / fps, d, a, frame_index=i)
+        r = right.step(1 / fps, d, a, frame_index=i)
         if lap == 3:
             frames.append((l, r))
 ```
 
-- **The first `step()` only stores the starting input.** Starting in the middle of vigorous motion gives a large first
-  swing: start from `AT_REST`, or run a few laps before use.
+- **Create one model per side outside the loop.** The first `step()` initializes the state. Time advances from
+  the second call. The first sample can already return a nonzero displacement, so rebuilding the model
+  every frame can look plausible. For vigorous motion, start at `AT_REST` or run a few laps first.
+- The optional `frame_index` counts successful calls from zero after construction or `reset()`. Keep counting
+  across laps. Calls without an index also count. A mismatch raises `ValueError` before updating the state,
+  so you can retry with the expected index. Omitting the index or always passing zero cannot detect recreation.
+- A failed step preserves history and the counter. Check seconds, metres and radians. If only this frame was wrong, correct it and retry the same index on the affected side.
+- If earlier input was wrong, correct it, call `reset()` and replay the whole clip. Convert degrees per second to radians per second before use. A restored older snapshot without a counter starts numbering at zero.
+- The default limit is 1,000 substeps per update (2 seconds). Check the time unit and use `reset()` across cuts. For an intentional long interval, set a positive integer `max_substeps` at construction or pass `--max-substeps` on the command line.
 - The model remembers the past. Give it **every frame, in order**. It cannot run backwards.
 - Call `reset()` at a cut, a teleport or a change of motion.
 - For large sizes with `"none"`, laps of the same motion can differ a little from each other.
+
+### Exporting at 30 fps
+
+`bake()` processes one evenly sampled clip from rest with the current model settings. It leaves live
+`step()` history and the frame counter untouched. Pass the whole continuous motion in one call.
+
+```python
+# Keep the original 60 fps poses. Only the output is sampled at 30 fps.
+drives = drive_from_poses(positions, rotations, fps=60)
+frames = model.bake(drives, fps=60, output_fps=30)
+```
+
+Keep the original position precision. Differentiating coarsely rounded positions at a higher rate can amplify errors.
+For a 30 fps source, differentiate the original poses at 30 fps. Repeating poses creates acceleration spikes.
+
+```python
+drives = drive_from_poses(positions, rotations, fps=30)
+frames = model.bake(drives, fps=30)
+trial = model.bake(drives, fps=30, interpolation="cubic")  # optional for running
+smooth = model.bake(drives, fps=30, output_fps=60, interpolation="linear")
+```
+
+- Supply one value per frame in `arms` or omit it for zero swing.
+- By default no interpolation is applied. Both `"linear"` and `"cubic"` insert one intermediate drive
+  and arm sample per interval and run at twice the input rate. Four-point cubic uses linear ends and
+  clamps interpolated arm swing to the range −1 to 1. Check for overshoot at sudden changes of direction.
+- `output_fps` must divide the calculation rate and defaults to the input rate. Output starts at zero
+  and ends at the final output tick within the clip. For example, 31 samples at 30 fps span one second
+  and give 61 samples at 60 fps.
+- Interpolation cannot recover lost high frequencies or missed peaks. See [bake_30fps.py](../examples/bake_30fps.py).
+
+### Starting mid-motion and baking loops
+
+If earlier motion is available, include it and keep only the desired output interval.
+Otherwise, see `bake_with_lead` in the [example](../examples/bake_30fps.py).
+It prepends 1.5 seconds at rest with zero arm swing and fades in both inputs over the first
+0.2 seconds of the clip. This changes the opening motion. Trim the lead using its duration
+in seconds multiplied by the **output** frame rate.
+
+For a loop, supply one cycle without a duplicate end pose. Use an even number of samples per
+cycle when exporting from 60 to 30 fps. Bake three cycles together and keep the last one.
+Increase the cycle count if the motion needs longer to settle.
+
+```python
+cycle = list(drive_from_poses(positions, rotations, fps=60, loop=True))
+assert len(cycle) % 2 == 0
+frames = model.bake(cycle * 3, fps=60, arms=list(arms) * 3, output_fps=30)
+last_cycle = frames[-(len(cycle) // 2):]
+```
 
 ## 6. Make the sway stronger
 
@@ -231,6 +307,8 @@ cat input.csv | natupy - --volume 743.54 --adult > out.csv
 
 - The first line of the input is `t,fx,fy,fz,wx,wy,wz,ax,ay,az,p`: seconds, the [nine numbers](#making-the-nine-numbers-yourself),
   and the arm swing.
+- Include each required column exactly once, in any order. Each row must match the header width. Use different input and output files.
+- Keep `t` finite and strictly increasing across laps. Errors identify the first invalid frame starting at zero.
 - The output is `t,T1_x_mm,T1_y_mm,...` in **millimetres**.
 - `--adult` is required.
 - `validation/run_unseen.csv` is a sample (one cycle of a run). For a loop, write about three laps in the file and use the
@@ -240,6 +318,7 @@ cat input.csv | natupy - --volume 743.54 --adult > out.csv
 
 | Symptom | Usual cause |
 |---|---|
+| Sway looks wrong, or `frame_index=1, expected 0` | Reuse the same model. Do not construct or reset it every frame. |
 | No sway, or very little | Wrong unit of length, wrong `fps`, or `reset()` in every frame |
 | Stuck at the limit | Centimetres instead of metres, or gravity with the wrong sign. Standing still must give `AT_REST` |
 | Sways in the wrong direction | Bone axes not corrected ([section 4](#if-the-bone-has-other-axes)), or axes not converted |
@@ -254,8 +333,9 @@ cat input.csv | natupy - --volume 743.54 --adult > out.csv
 
 | Name | What it does |
 |---|---|
-| `SwayModel(volume_ml, condition, *, adult, side="L", softness=1, damping=1)` | model of one side |
-| `.step(dt, drive, arm=0)` | advance by `dt` seconds; returns `{point: (left, up, forward)}` in metres |
+| `SwayModel(volume_ml, condition, *, adult, side="L", softness=1, damping=1, max_substeps=1000)` | model of one side |
+| `.bake(drives, fps, *, arms=None, output_fps=None, interpolation=None)` | compute a list of displacements for an evenly spaced clip |
+| `.step(dt, drive, arm=0, *, frame_index=None)` | advance by `dt` seconds; returns `{point: (left, up, forward)}` in metres |
 | `.tune(softness=..., damping=...)` | change the strength, also during a motion |
 | `.reset()` | back to standing still; keeps `softness` and `damping` |
 | `.rest` | standing positions of the 19 points (m) |
