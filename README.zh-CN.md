@@ -16,16 +16,24 @@
 - 提供 `softness`(柔软度)和 `damping`(阻尼)参数,可以让晃动更大、持续更久
 - 因果式计算:每帧调用一次,可以边播放边运行
 
-> **状态:实验版(0.1.0)。** 模型对比的对象是 FEM,**不是真人实测数据**。
+> **状态:实验版(0.2.0)。** 模型对比的对象是 FEM,**不是真人实测数据**。
 > 请勿用于医疗判断,也不要用它来证明某件衣物的性能。
 
 ## 安装
 
+在虚拟环境中运行以下命令，从 GitHub 安装或更新。
+
 ```bash
-pip install git+https://github.com/mino-minomushi/NatuPy
+python -m pip install --upgrade git+https://github.com/mino-minomushi/NatuPy.git
+python -c "import natupy; print(natupy.__version__)"
 ```
 
-要运行示例和验证,请克隆仓库后在其中执行 `pip install .`。
+如需使用示例和验证数据，请下载源码并在包含 `pyproject.toml` 的目录中运行以下命令。
+
+```bash
+python -m pip install --no-index .
+python -c "import natupy; print(natupy.__version__)"
+```
 
 ## 使用
 
@@ -34,10 +42,14 @@ from natupy import SwayModel, drive_from_poses
 
 drives = drive_from_poses(positions, rotations, fps=60, loop=True)   # 胸廓的动画
 model = SwayModel(400, "sports", adult=True, side="L")
-for d in drives:
-    moved = model.step(1 / 60, d, arm=0.0)      # 单位为米,胸廓坐标系
-    print(moved["N3"])                          # 顶端:(左, 上, 前)
+for i, d in enumerate(drives):
+    moved = model.step(1 / 60, d, frame_index=i)    # 单位为米,胸廓坐标系
+    print(moved["N3"])                             # 顶端:(左, 上, 前)
 ```
+
+**每一侧的模型只在循环外创建一次，并在后续帧中复用。** 每帧都重新创建模型或调用 `reset()` 会丢失运动历史，即使输出看起来仍在晃动。可选参数 `frame_index` 用于检查从 0 开始的连续帧号，顺序不符时会抛出 `ValueError`。
+
+**输出 30 fps** 时，如果原始数据是 60 fps，可使用 `frames = model.bake(drives, fps=60, output_fps=30)`，先逐帧计算，再提取输出。原始数据只有 30 fps 时请设置 `fps=30`。[30 fps 示例](examples/bake_30fps.py) 展示了可选的插值方式。
 
 `python examples/character.py` 演示了从胸部骨骼到移动顶点的完整流程。**[docs/USAGE.md](docs/USAGE.md)**
 对每一步都有说明:Blender、Unity、Unreal 和 glTF 的坐标轴、骨骼偏移、循环动画、结果的应用方式,以及常见问题。
@@ -124,7 +136,7 @@ SwayModel(400, "bra", adult=True, softness=1.5, damping=0.5)
 - 右侧是左侧的精确镜像,没有为右侧单独运行 FEM。
 - 抬起手臂、触碰、躺下和倒立的动作未建模。
 - 大幅旋转跳跃以及比跑步更强的冲击,不在本包所含的验证范围内。
-- 帧率会影响结果。与 167 fps 的输入相比,跑步中顶端幅度在 60 fps 时小 1 到 4%,在 30 fps 时小 4 到 12%。请使用 60 fps 或更高。
+- 帧率会影响结果。与 167 fps 的输入相比,跑步中顶端幅度在 60 fps 时小 1 到 4%,在 30 fps 时小 4 到 12%。请尽量保留原始输入帧率。
 - FEM 只使用了一种成年人体型、一组材料参数和较粗的网格。实际人体存在个体差异。
 
 ## 论文

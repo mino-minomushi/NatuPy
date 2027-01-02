@@ -20,6 +20,7 @@ left = SwayModel(400, "sports", adult=True, side="L")
 right = SwayModel(400, "sports", adult=True, side="R")
 for i in range(4 * FRAMES):
     swing = arm_swing(20 * math.sin(2 * math.pi * HZ * i / FPS), -20 * math.sin(2 * math.pi * HZ * i / FPS))
-    a, b = left.step(1 / FPS, drives[i % FRAMES], swing), right.step(1 / FPS, drives[i % FRAMES], swing)
+    a = left.step(1 / FPS, drives[i % FRAMES], swing, frame_index=i)
+    b = right.step(1 / FPS, drives[i % FRAMES], swing, frame_index=i)
     if i >= 3 * FRAMES:
         print(f"{i / FPS:.3f} s  left {1000 * a['N3'][1]:+7.2f} mm  right {1000 * b['N3'][1]:+7.2f} mm")

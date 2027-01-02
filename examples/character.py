@@ -20,6 +20,8 @@ def thorax_from_bone(bone_positions, bone_rotations, rest_position, rest_rotatio
     tip  world position of the left tip in the rest pose
     n3   model.rest["N3"] multiplied by the size of the character (height / 1.70)
     """
+    if len(bone_positions) != len(bone_rotations):
+        raise ValueError("expected the same number of bone positions and rotations")
     origin = [rest_position[0], tip[1] - n3[1], tip[2] - n3[2]]  # on the midline
     offset = [a - b for a, b in zip(origin, rest_position)]
     positions, rotations = [], []
@@ -65,7 +67,7 @@ def main():
     vertices = {"tip": tip, "above": (0.095, 1.19, 0.09), "collarbone": (0.06, 1.32, 0.03)}
     weights = {k: vertex_weights(v, tip, left.rest, size) for k, v in vertices.items()}
     for i in range(4 * frames):  # three laps to settle, then keep the fourth
-        moved = left.step(1 / fps, drives[i % frames])
+        moved = left.step(1 / fps, drives[i % frames], frame_index=i)
         if i >= 3 * frames and i % 5 == 0:
             r, row = rotations[i % frames], []
             for k in vertices:

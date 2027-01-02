@@ -5,9 +5,13 @@ See docs/MODEL.md for the equations. Only the Python standard library is used.
 """
 import json
 import math
+from copy import copy
 from functools import lru_cache
+from numbers import Integral
 from operator import mul
 from pathlib import Path
+
+from ._bake import bake as _bake
 
 GRAVITY = 9.80665
 VOLUMES_ML = (100.0, 200.0, 300.0, 400.0, 534.21, 635.07, 743.54, 859.93, 984.55)
@@ -20,6 +24,7 @@ _ALIASES = {"なし": "none", "ブラ": "bra", "スポブラ": "sports", "ビキ
 SOFTNESS_RANGE = (1.0, 2.0)
 DAMPING_RANGE = (0.25, 1.0)
 _DOF = 5
+DEFAULT_MAX_SUBSTEPS = 1000
 _MAX_STEP = 0.002  # s, longest integration step
 _REFERENCE_ML = 743.54  # this volume was identified without velocity and force terms in the readout
 
@@ -227,14 +232,19 @@ class SwayModel:
     side       "L" or "R". Everything was identified on the left; "R" is its exact mirror image.
     softness   1 (standard) to 2. Larger = softer tissue and looser support = stronger sway
     damping    1 (standard) down to 0.25. Smaller = the sway lasts longer
+    max_substeps  positive integer budget per update (default 1000, or 2 seconds)
 
     softness and damping are for stronger, more expressive motion. Only the standard values were
     compared with finite element analysis.
     """
 
-    def __init__(self, volume_ml, condition, *, adult=False, side="L", softness=1.0, damping=1.0):
+    def __init__(self, volume_ml, condition, *, adult=False, side="L", softness=1.0, damping=1.0,
+                 max_substeps=DEFAULT_MAX_SUBSTEPS):
         if adult is not True:
             raise NotAdultError("This model is for adult bodies only. Pass adult=True to confirm.")
+        if isinstance(max_substeps, bool) or not isinstance(max_substeps, Integral) or max_substeps < 1:
+            raise ValueError("max_substeps must be a positive integer")
+        self.max_substeps = int(max_substeps)
         condition = _ALIASES.get(condition, condition)
         if condition not in CONDITIONS:
             raise ValueError(f"condition must be one of {CONDITIONS}: {condition!r}")
@@ -250,6 +260,19 @@ class SwayModel:
         self.rest = {k: (self._sign * p["rest"][0], p["rest"][1], p["rest"][2]) for k, p in zip(POINTS, self._points)}
         self.tune(softness=softness, damping=damping)
         self.reset()
+
+    def __setstate__(self, state):
+        # Older snapshots have history but no counter. Start numbering on restore.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_next_frame", 0)
+        self.__dict__.setdefault("max_substeps", DEFAULT_MAX_SUBSTEPS)
+
+    def _check_interval(self, dt):
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be finite and positive, in seconds")
+        if dt / _MAX_STEP - 1e-9 > self.max_substeps:
+            raise ValueError(f"dt exceeds max_substeps={self.max_substeps}. Check seconds, "
+                             "reset at a cut, or increase max_substeps for an intentional long interval.")
 
     def tune(self, *, softness=None, damping=None):
         """Change softness and/or damping. This may be done in the middle of a motion."""
@@ -269,53 +292,121 @@ class SwayModel:
         self._extra = _Readout400Bra(self._c["readout400"]) if "readout400" in self._c else None
         self._force = [0.0] * 3
         self._last = None
+        self._next_frame = 0
 
-    def step(self, dt, drive, arm=0.0):
+    def bake(self, drives, fps, *, arms=None, output_fps=None, interpolation=None):
+        """Compute a separate clip from rest with the current settings, leaving step() state intact.
+
+        fps describes the equally spaced input samples. Optional arms has one value per drive.
+        None uses the source rate. 'linear' or 'cubic' inserts one drive between adjacent samples
+        and runs at twice the source rate. Four-point cubic uses linear ends. Output starts at t=0
+        and ends on the last output tick within the clip. output_fps defaults to the source fps
+        and must divide the calculation rate. Returns a list of step() displacement dictionaries.
+        """
+        return _bake(self, drives, fps, arms, output_fps, interpolation)
+
+    @staticmethod
+    def _sample(drive, arm):
+        try:
+            p = float(arm)
+            d = [float(x) for x in drive]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("expected numeric drive and arm values") from exc
+        if len(d) != 9 or not all(map(math.isfinite, d)):
+            raise ValueError("expected nine finite drive values")
+        if not math.isfinite(p) or abs(p) > 1.00001:
+            raise ValueError(f"arm must be within -1 to 1: {arm!r}")
+        return d, p
+
+    def step(self, dt, drive, arm=0.0, *, frame_index=None):
         """Advance by dt seconds and return {point: (x, y, z)}, the displacement from standing, in metres.
 
         drive  nine numbers in the thorax frame: specific force = gravity - acceleration (m/s^2),
                angular velocity (rad/s), angular acceleration (rad/s^2). Standing still is AT_REST.
         arm    arm swing, -1 to 1 (see natupy.arm_swing)
-        The input is taken as linear between calls. The first call only sets the starting input.
+        frame_index  optional zero-based count of successful calls since creation or reset,
+                     including calls without an index. Keep counting across laps.
+        Input is linear between calls. The first call initializes the state and returns a
+        displacement without advancing the dynamics. Reuse the same model for subsequent frames.
+        A failed step leaves the previous state intact. Correct the input and retry the same index.
         """
-        d = [float(x) for x in drive]
-        p = float(arm)
-        if len(d) != 9 or not dt > 0 or not all(map(math.isfinite, [dt, p, *d])):
-            raise ValueError("step() needs dt > 0 and nine finite drive values")
-        if abs(p) > 1.00001:
-            raise ValueError(f"arm must be within -1 to 1: {arm!r}")
+        if frame_index is not None:
+            if not isinstance(frame_index, Integral) or isinstance(frame_index, bool) or frame_index < 0:
+                raise ValueError("frame_index must be a nonnegative integer")
+            if frame_index != self._next_frame:
+                hint = ("Create a model once per side outside the loop and reuse it. Do not reset every frame."
+                        if self._next_frame == 0 else
+                        "Pass each frame once, in order. Keep counting across laps, or reset for a new motion.")
+                raise ValueError(f"frame_index={frame_index}, expected {self._next_frame}. {hint}")
+        try:
+            dt = float(dt)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("dt must be finite and positive, in seconds") from exc
+        self._check_interval(dt)
+        d, p = self._sample(drive, arm)
         if self.side == "R":
             d, p = [-d[0], d[1], d[2], d[3], -d[4], -d[5], d[6], -d[7], -d[8]], -p
+        try:
+            return self._advance(dt, d, p)
+        except ArithmeticError as exc:
+            raise ValueError(f"numerical failure at frame {self._next_frame}. "
+                             "Check dt in seconds and drive units (m, s, rad). "
+                             "For earlier bad input, reset and replay corrected frames.") from exc
+
+    def _advance(self, dt, d, p):
+        # Each step replaces state arrays, leaving the old ones and coefficients intact.
+        # Advance shallow copies so even a late readout failure leaves the frame retryable.
+        dynamics, history = copy(self._dynamics), copy(self._history)
+        extra, force = copy(self._extra), self._force
+        if not math.isfinite(_dot(d, d)):
+            raise OverflowError("drive magnitude")
         if self._last is not None:
             d0, p0 = self._last
-            self._dynamics.step(dt, d0, d, p0, p)
+            dynamics.step(dt, d0, d, p0, p)
             if self.volume_ml != _REFERENCE_ML:
-                self._force = _lag(self._force, self._force_at_rest(d0), self._force_at_rest(d), dt, 0.015)
-        self._last = (d, p)
-        out = self._read(p)
-        if self._extra:
-            out = self._extra.step(dt, d, p, self._dynamics.z, self._dynamics.v, out)
-        history, cap = self._history.step(dt, d, p), self._c["history"]["cap_mm"]
-        out = [x + 0.001 * max(-cap, min(cap, _dot(row, history)))
+                force = _lag(force, self._force_at_rest(d0), self._force_at_rest(d), dt, 0.015)
+        if not all(map(math.isfinite, dynamics.z + dynamics.v + force)):
+            raise FloatingPointError("non-finite dynamics")
+        out = self._read(p, dynamics, force)
+        if extra:
+            out = extra.step(dt, d, p, dynamics.z, dynamics.v, out)
+        features, cap = history.step(dt, d, p), self._c["history"]["cap_mm"]
+        out = [x + 0.001 * max(-cap, min(cap, _dot(row, features)))
                for x, row in zip(out, self._c["history"]["weights"])]
-        return {k: (self._sign * out[3 * i], out[3 * i + 1], out[3 * i + 2]) for i, k in enumerate(POINTS)}
+        if not all(map(math.isfinite, out)):
+            raise FloatingPointError("non-finite displacement")
+        moved = {k: (self._sign * out[3 * i], out[3 * i + 1], out[3 * i + 2]) for i, k in enumerate(POINTS)}
+        self._dynamics, self._history, self._extra = dynamics, history, extra
+        self._last, self._force = (d, p), force
+        self._next_frame += 1
+        return moved
 
     def positions(self, displacement):
         """Add a displacement returned by step() to the standing shape."""
-        return {k: tuple(a + b for a, b in zip(self.rest[k], displacement[k])) for k in POINTS}
+        positions = {}
+        for k in POINTS:
+            try:
+                x, y, z = displacement[k]
+                point = tuple(a + b for a, b in zip(self.rest[k], (x, y, z)))
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"expected three displacement coordinates for {k}") from exc
+            if not all(map(math.isfinite, point)):
+                raise ValueError(f"non-finite position for {k}")
+            positions[k] = point
+        return positions
 
     def _force_at_rest(self, d):
         r, w = self._dynamics.center, d[3:6]
         euler, centrifugal = _cross(d[6:9], r), _cross(w, _cross(w, r))
         return [d[i] - euler[i] - centrifugal[i] + (GRAVITY if i == 1 else 0.0) for i in range(3)]
 
-    def _read(self, p):
-        z, limit = self._dynamics.z, self._c["readout"]["bend_limit"]
+    def _read(self, p, dynamics, force):
+        z, limit = dynamics.z, self._c["readout"]["bend_limit"]
         bent = [t / math.sqrt(1 + (t / limit) ** 2) for t in z]
         f = z + [p] + [bent[i] * bent[j] for i in range(_DOF) for j in range(i, _DOF)]
         if self.volume_ml != _REFERENCE_ML:
-            f += [p * abs(p), p * p] + [t / math.sqrt(1 + (t / 0.9) ** 2) for t in self._dynamics.v]
-            f += [t / math.sqrt(1 + (t / 23) ** 2) for t in self._force]
+            f += [p * abs(p), p * p] + [t / math.sqrt(1 + (t / 0.9) ** 2) for t in dynamics.v]
+            f += [t / math.sqrt(1 + (t / 23) ** 2) for t in force]
         out = []
         for point in self._points:
             d = [_dot(f, row) for row in point["weights"]]
